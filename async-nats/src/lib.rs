@@ -454,6 +454,37 @@ struct Multiplexer {
     subject: Subject,
     prefix: Subject,
     senders: HashMap<String, oneshot::Sender<Message>>,
+    /// Number of `senders` at which the next insert first drops those nobody waits for.
+    sweep_at: usize,
+}
+
+impl Multiplexer {
+    /// Below this many entries a sweep is not worth its cost.
+    const MIN_SWEEP: usize = 64;
+
+    fn new(subject: Subject, prefix: Subject) -> Self {
+        Multiplexer {
+            subject,
+            prefix,
+            senders: HashMap::new(),
+            sweep_at: Self::MIN_SWEEP,
+        }
+    }
+
+    /// Remembers who waits for the answer to `token`.
+    ///
+    /// A request that timed out or was cancelled drops its receiver, and no answer may ever come
+    /// to remove its entry. Such entries are swept out here, but only once the map has doubled
+    /// since the last sweep, so the cost per request stays constant on average.
+    fn insert(&mut self, token: String, sender: oneshot::Sender<Message>) {
+        if self.senders.len() >= self.sweep_at {
+            self.senders.retain(|_, sender| !sender.is_closed());
+            self.sweep_at = (self.senders.len() * 2).max(Self::MIN_SWEEP);
+            // A sweep walks the whole capacity, so one burst must not make all later ones slow.
+            self.senders.shrink_to(self.sweep_at);
+        }
+        self.senders.insert(token, sender);
+    }
 }
 
 /// A connection handler which facilitates communication from channels to a single shared connection.
@@ -905,18 +936,14 @@ impl ConnectionHandler {
                         queue_group: None,
                     });
 
-                    self.multiplexer.insert(Multiplexer {
-                        subject,
-                        prefix,
-                        senders: HashMap::new(),
-                    })
+                    self.multiplexer.insert(Multiplexer::new(subject, prefix))
                 };
                 self.connector
                     .connect_stats
                     .out_messages
                     .add(1, Ordering::Relaxed);
 
-                multiplexer.senders.insert(token.to_owned(), sender);
+                multiplexer.insert(token.to_owned(), sender);
 
                 let respond: Subject = format!("{}{}", multiplexer.prefix, token).into();
 
@@ -1924,5 +1951,163 @@ mod tests {
             let mut addrs_iter = arr.to_server_addrs().unwrap();
             assert_eq!(addrs_iter.next().unwrap().port(), expected_port);
         }
+    }
+
+    /// Connects a client whose connection handler comes back once every handle is dropped,
+    /// so a test can look at the state the handler ended with.
+    async fn connect_with_handler(
+        url: String,
+    ) -> (Client, tokio::task::JoinHandle<ConnectionHandler>) {
+        let options = ConnectOptions::new();
+        let (events_tx, mut events_rx) = mpsc::channel(128);
+        let (state_tx, state_rx) = tokio::sync::watch::channel(State::Pending);
+        let max_payload = Arc::new(AtomicUsize::new(DEFAULT_SERVER_MAX_PAYLOAD));
+        let statistics = Arc::new(Statistics::default());
+        let mut connector = Connector::new(
+            url,
+            ConnectorOptions {
+                tls_required: options.tls_required,
+                certificates: options.certificates,
+                client_key: options.client_key,
+                client_cert: options.client_cert,
+                tls_client_config: options.tls_client_config,
+                tls_first: options.tls_first,
+                auth: options.auth,
+                no_echo: options.no_echo,
+                connection_timeout: options.connection_timeout,
+                name: options.name,
+                ignore_discovered_servers: options.ignore_discovered_servers,
+                retain_servers_order: options.retain_servers_order,
+                read_buffer_capacity: options.read_buffer_capacity,
+                reconnect_delay_callback: options.reconnect_delay_callback,
+                auth_callback: options.auth_callback,
+                max_reconnects: options.max_reconnects,
+                local_address: options.local_address,
+                reconnect_to_server_callback: options.reconnect_to_server_callback,
+            },
+            events_tx,
+            state_tx,
+            max_payload.clone(),
+            statistics.clone(),
+        )
+        .unwrap();
+        let (info, connection) = connector.try_connect().await.unwrap();
+        let (info_sender, info_watcher) = tokio::sync::watch::channel(Some(info));
+        let (sender, mut receiver) = mpsc::channel(options.sender_capacity);
+        let client = Client::new(
+            info_watcher,
+            state_rx,
+            sender,
+            options.subscription_capacity,
+            options.inbox_prefix,
+            options.request_timeout,
+            max_payload,
+            statistics,
+            options.skip_subject_validation,
+        );
+        task::spawn(async move { while events_rx.recv().await.is_some() {} });
+        let handler = task::spawn(async move {
+            let mut handler =
+                ConnectionHandler::new(connection, connector, info_sender, options.ping_interval);
+            handler.process(&mut receiver).await;
+            handler
+        });
+        (client, handler)
+    }
+
+    /// Sends `count` requests to `subject`, which has a subscriber that never answers.
+    async fn time_out_requests(client: &Client, subject: &'static str, count: usize) {
+        let requests = (0..count).map(|_| {
+            let request = Request::new().timeout(Some(Duration::from_millis(20)));
+            client.send_request(subject, request)
+        });
+        // In batches, so that later requests are registered after earlier ones timed out.
+        let mut requests = requests.collect::<VecDeque<_>>();
+        while !requests.is_empty() {
+            let batch = requests.drain(..requests.len().min(50));
+            for result in futures_util::future::join_all(batch).await {
+                assert_eq!(result.unwrap_err().kind(), RequestErrorKind::TimedOut);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_that_time_out_leave_the_client() {
+        const REQUESTS: usize = 2_000;
+        let server = nats_server::run_basic_server();
+        let (client, handler) = connect_with_handler(server.client_url()).await;
+        let silent = client.subscribe("silent").await.unwrap();
+
+        time_out_requests(&client, "silent", REQUESTS).await;
+
+        drop((client, silent));
+        let handler = handler.await.unwrap();
+        let held = handler.multiplexer.unwrap().senders.len();
+        assert!(
+            held <= 200,
+            "{held} of {REQUESTS} timed out requests are still held"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_waiting_request_gets_its_answer_after_others_timed_out() {
+        use futures_util::StreamExt;
+
+        const REQUESTS: usize = 1_000;
+        let server = nats_server::run_basic_server();
+        let (client, handler) = connect_with_handler(server.client_url()).await;
+        let silent = client.subscribe("silent").await.unwrap();
+        let mut slow = client.subscribe("slow").await.unwrap();
+
+        let waiting = task::spawn({
+            let client = client.clone();
+            async move {
+                let request = Request::new().timeout(Some(Duration::from_secs(60)));
+                client.send_request("slow", request).await
+            }
+        });
+        let question = slow.next().await.unwrap();
+
+        time_out_requests(&client, "silent", REQUESTS).await;
+
+        client
+            .publish(question.reply.unwrap(), "answer".into())
+            .await
+            .unwrap();
+        assert_eq!(waiting.await.unwrap().unwrap().payload, "answer");
+
+        drop((client, silent, slow));
+        let handler = handler.await.unwrap();
+        // The answer only means something if timed out requests were dropped meanwhile.
+        assert!(handler.multiplexer.unwrap().senders.len() < REQUESTS);
+    }
+
+    #[test]
+    fn multiplexer_sweeps_only_after_doubling_and_keeps_who_waits() {
+        const WAITING: usize = 10_000;
+        let mut multiplexer = Multiplexer::new("inbox.*".into(), "inbox.".into());
+        let mut receivers = Vec::new();
+        let mut sweeps = Vec::new();
+        for token in 0..WAITING {
+            let (sender, receiver) = oneshot::channel();
+            let sweep_at = multiplexer.sweep_at;
+            multiplexer.insert(token.to_string(), sender);
+            receivers.push(receiver);
+            if multiplexer.sweep_at != sweep_at {
+                sweeps.push(token);
+            }
+        }
+        assert_eq!(multiplexer.senders.len(), WAITING);
+        assert_eq!(sweeps, [64, 128, 256, 512, 1024, 2048, 4096, 8192]);
+
+        // Once nobody waits any more, the next sweep forgets the burst and gives its memory back.
+        receivers.clear();
+        let burst = multiplexer.senders.capacity();
+        for token in WAITING..=multiplexer.sweep_at {
+            multiplexer.insert(token.to_string(), oneshot::channel().0);
+        }
+        assert_eq!(multiplexer.senders.len(), 1);
+        assert_eq!(multiplexer.sweep_at, Multiplexer::MIN_SWEEP);
+        assert!(multiplexer.senders.capacity() < burst / 10);
     }
 }
